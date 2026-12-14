@@ -54,11 +54,14 @@ VMM-backed from the shared pool; sink/tail rings, GDN conv/recurrent state, PLE 
 drafter ring banks stay stock per-lane allocations. The pool itself is dtype-agnostic: each layout
 registers its planes in one generic registry (`gpu::kv_pool_geom::PoolGeom`, ranges with a linear or
 sealed prefix rule) and the map/drop/write/alias math is written once against it, so bf16/q4/tq/
-k8v4/k8v8/sealkv-k4v2/sealkv-k2v2 all pool through the same code path; a new KV format only
+k8v4/k8v8/nvfp4/sealkv-k4v2/sealkv-k2v2 all pool through the same code path; a new KV format only
 registers its planes. Kernel row layout and every numeric path are
 unchanged; the pool only changes address mapping, so output is bit-identical. Row-major sizing:
 k8v4 is 12,800 B/token all-in (K 6,400 + V 3,840 + QSA 2,560 at 10 layers x 2 heads), so a 32 GB
-pool holds ~2.5M live tokens. Semantics match the EXL3
+pool holds ~2.5M live tokens. `--kv-cache nvfp4` (E2M1 codes + FP8 e4m3 scale per 16, codes/scales
+split, 144 B/head row K and V, plus FP8 e4m3 QSA raw keys at 128 B/token/layer — the Qwen4
+QAT-native KV format) is 7,040 B/token all-in (K 2,880 + V 2,880 + QSA 1,280), so a 32 GB pool
+holds ~4.5M live tokens; its QSA plane registers a 128 B row instead of the bf16 256 B row. Semantics match the EXL3
 server: admission maps the prompt's whole extent up front (idle lanes evicted smallest-first, largest idle
 kept; the victim's prefix is archived into the PrefixPool before its pages drop), a prompt that cannot fit
 while lanes decode waits at the queue head, a decoding lane the pool cannot grow ends `finish=length`, and a
@@ -72,7 +75,9 @@ aligned, at the 2 MiB VMM granularity. The start is `slot * kv_heads * cap * row
 **32,768 rows for k8v4** (320 B K, 192 B V rows), 16,384 for a 128 B QSA row, 8,192 for 256 B. A size
 that is not a multiple keeps the slot/head phase, and a fork then copies the planes it cannot share
 instead of aliasing them. k8v4 is aligned at every shipped stride; a row size that is not a multiple
-of 64 B only aligns at 131,072 rows and up (128K / 256K / 512K / 1M). The boot `[kv-vmm]` line prints
+of 64 B only aligns at 131,072 rows and up (128K / 256K / 512K / 1M). `--kv-cache nvfp4` is that
+case (144 B K/V rows): at `--max-seq-len 32768` only its 128 B QSA plane aliases, so a fork copies
+the K/V prefix and spends those pool pages; at 65,536 one head aliases, and 128K and up are exact. The boot `[kv-vmm]` line prints
 a `note:` when the configured stride does not align this model's row size; pick a multiple of the
 printed step for full aliasing, or leave it (the fork is then a bulk copy, still far cheaper than a
 cold prefill).
