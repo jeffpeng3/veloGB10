@@ -66,6 +66,18 @@ prompt larger than the pool itself finishes `length` at admission. `--kv-pool-gb
 this path; `full` maps every page at boot for parity proving. TP>1 and the lossless auditor fall back to the
 stock allocation with one notice (`velogb10_kv_vmm_fallback`), never a boot refusal.
 
+**Page alignment of row-major planes.** A fork aliases only ranges whose `(slot, head)` start is page
+aligned, at the 2 MiB VMM granularity. The start is `slot * kv_heads * cap * row_bytes` plus
+`head * cap * row_bytes`, so the stride must be a multiple of `2 MiB / gcd(2 MiB, row_bytes)`:
+**32,768 rows for k8v4** (320 B K, 192 B V rows), 16,384 for a 128 B QSA row, 8,192 for 256 B. A size
+that is not a multiple keeps the slot/head phase, and a fork then copies the planes it cannot share
+instead of aliasing them. k8v4 is aligned at every shipped stride; a row size that is not a multiple
+of 64 B only aligns at 131,072 rows and up (128K / 256K / 512K / 1M). The boot `[kv-vmm]` line prints
+a `note:` when the configured stride does not align this model's row size; pick a multiple of the
+printed step for full aliasing, or leave it (the fork is then a bulk copy, still far cheaper than a
+cold prefill).
+
+
 This is what makes `--max-batch 8 --max-seq-len 1048576` a shared budget instead of 8 fixed 1M slabs:
 size `--kv-pool-gb` for the total live context you want (the boot `[kv-vmm]` line prints pool/reserved/mapped;
 `/metrics` carries the same counters as the EXL3 path). Note the PrefixPool and the pool draw from the same

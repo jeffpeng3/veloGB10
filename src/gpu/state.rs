@@ -200,6 +200,28 @@ impl GpuModel {
                     }
                 }
             }
+            // Page-alignment notice: alias_plan only shares ranges whose
+            // (slot, head) start is page-aligned, so a stride that is not a
+            // multiple of the row's page step silently degrades a fork to a
+            // full K/V copy. Say so at boot instead of leaving it to the
+            // [kv-vmm] fork line.
+            if req.mode == crate::kv_vmm::Mode::Lazy {
+                use super::kv_pool_geom::page_aligned_row_step;
+                let k_step = page_aligned_row_step(g.k_row_bytes);
+                let v_step = page_aligned_row_step(g.v_row_bytes);
+                let mut copies = Vec::new();
+                if !stride.is_multiple_of(k_step) { copies.push("K"); }
+                if !stride.is_multiple_of(v_step) { copies.push("V"); }
+                if !copies.is_empty() {
+                    let step = k_step.max(v_step);
+                    crate::reprintln!(
+                        "[kv-vmm] note: max-seq-len {stride} is not a multiple of {step} rows, so the \
+                         pooled {} plane(s) do not start on 2 MiB page boundaries at this row size \
+                         (K {} B, V {} B): active-lane forks copy them instead of aliasing. Use a \
+                         max-seq-len that is a multiple of {step} for full page aliasing.",
+                        copies.join("/"), g.k_row_bytes, g.v_row_bytes);
+                }
+            }
             g.pool_geom()
         };
         vmm.seal();

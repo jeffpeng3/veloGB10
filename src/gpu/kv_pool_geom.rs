@@ -56,6 +56,20 @@ fn gcd(mut a: usize, mut b: usize) -> usize {
     a
 }
 
+/// Token stride granularity at which a row-major plane's head ranges first
+/// start on a pool-page boundary: the smallest `rows` with
+/// `rows * row_bytes` a multiple of `KV_POOL_PAGE`. A `cap` that is a multiple
+/// of this puts every (slot, head) range on a page boundary; any other `cap`
+/// keeps the slot/head phase, so `alias_plan` can only share the planes whose
+/// row size does divide the page (row-major K/V never; QSA at 128/256 B does).
+/// 144 B -> 131072 rows, 320/192 B -> 32768, 128 B -> 16384.
+pub fn page_aligned_row_step(row_bytes: usize) -> usize {
+    if row_bytes == 0 {
+        return 1;
+    }
+    KV_POOL_PAGE / gcd(KV_POOL_PAGE, row_bytes)
+}
+
 /// Smallest sealed-block stride `>= usable_blocks` whose byte size
 /// (`stride * nsub * blk_bytes`) is a whole number of pool pages, so every
 /// (slot, head) sealed range starts on a page boundary.
@@ -586,6 +600,28 @@ mod tests {
         let full_drop = g.pool_geom().slot_drop_ranges(0, g.cap);
         assert_eq!(full_drop.len(), 20);
         assert!(full_drop.iter().all(|&(_, len)| len == g.head_stride_bytes() - g.sealed_prefix_bytes(g.cap)));
+    }
+
+    #[test]
+    fn page_aligned_row_step_matches_row_sizes() {
+        use super::{page_aligned_row_step, KV_POOL_PAGE};
+        // First token count whose rows fill whole pool pages.
+        assert_eq!(page_aligned_row_step(144), 131_072); // nvfp4 K/V rows
+        assert_eq!(page_aligned_row_step(320), 32_768); // k8v4 K
+        assert_eq!(page_aligned_row_step(192), 32_768); // k8v4 V
+        assert_eq!(page_aligned_row_step(128), 16_384); // FP8 QSA
+        assert_eq!(page_aligned_row_step(256), 8_192); // bf16 QSA
+        assert_eq!(page_aligned_row_step(KV_POOL_PAGE), 1);
+        // Exactly that many rows is aligned; one row less is not.
+        for (row, step) in [(144, 131_072), (320, 32_768), (128, 16_384)] {
+            assert_eq!((step * row) % KV_POOL_PAGE, 0);
+            assert_ne!((step - 1) * row % KV_POOL_PAGE, 0);
+        }
+        // The shipped Qwen4 strides: 32K misaligns nvfp4 K/V, 128K/256K/1M do not.
+        assert_ne!(32_768 % page_aligned_row_step(144), 0);
+        for cap in [131_072, 262_144, 524_288, 1_048_576] {
+            assert_eq!(cap % page_aligned_row_step(144), 0);
+        }
     }
 
     #[test]
