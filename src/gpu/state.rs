@@ -76,9 +76,553 @@ impl GpuModel {
     pub fn kv_quant(&self) -> bool { self.kv_quant }
 }
 
+/// A resolved `--kv-pool` request for the Qwen4 serving path. The scheduler
+/// resolves eligibility (TP=1, no lossless audit, `--kv-pool-gb` present for
+/// lazy) and passes `Some` only when the pool may engage; construction still falls
+/// back to the stock allocation if the pool cannot be created or cannot hold every
+/// lane's floor extent (never refuse to boot).
+#[derive(Clone, Copy, Debug)]
+pub struct KvPoolRequest {
+    pub mode: crate::kv_vmm::Mode,
+    /// Physical pool size for lazy (required there); `None` under full = cover every
+    /// plane (the parity-proving mode).
+    pub pool_bytes: Option<usize>,
+}
+
 impl GpuModel {
-    pub fn new_batch_state(&self, kv_slots: usize, state_slots: usize, max_seq_len: usize) -> BatchGpuState {        let cfg = &self.cfg;
+    /// Try to build the shared KV pool for a state of `kv_slots` slots at
+    /// `stride`: reserve every full-attention layer's positional planes (sealed +
+    /// QSA under SealKV, K + V + QSA under the row-major formats), seal, and
+    /// (lazy) map each slot's floor extent so graph-capture warmup never touches
+    /// an unmapped row. `None` = fall back to stock allocation (one notice + the
+    /// `velogb10_kv_vmm_fallback` gauge, via `note_fallback_once`).
+    fn try_kv_pool(&self, kv_slots: usize, stride: usize, req: KvPoolRequest)
+        -> Option<Box<KvPool>>
+    {
+        use super::kv_pool_geom::{extent_rows, floor_extent, page_aligned_stride_blocks,
+            RowPoolGeom, SealPoolGeom, KV_POOL_FLOOR_ROWS, KV_POOL_PAGE};
+        debug_assert_eq!(KV_POOL_PAGE, crate::kv_vmm::PAGE);
+        if kv_slots == 0 {
+            return None;
+        }
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let fa_layers = cfg.layer_types.iter()
+            .filter(|t| matches!(t, LayerType::FullAttention)).count();
+        if fa_layers == 0 {
+            return None;
+        }
+        let qsa_on = self.qsa_enabled(stride);
+        let hdx = if qsa_on { cfg.indexer_head_dim } else { 0 };
+        let fallback = |why: String| -> Option<Box<KvPool>> {
+            crate::kv_vmm::note_fallback_once(2, &format!(
+                "--kv-pool {} asked on the Qwen4 path, but {why}: served with the \
+                 standard per-lane KV allocation; /metrics velogb10_kv_vmm_fallback",
+                if req.mode == crate::kv_vmm::Mode::Lazy { "lazy" } else { "full" }));
+            None
+        };
+        let mut vmm = match crate::kv_vmm::KvVmm::new(req.mode, self.dev.ordinal(), req.pool_bytes) {
+            Ok(v) => v,
+            Err(e) => return fallback(format!("the pool could not be created ({e:#})")),
+        };
+        // Reserve every positional plane up front. Fresh pages are zero-filled on map
+        // (reserve(zero=true)): stock boot zeroes the planes in zero_state and the QSA
+        // indexer reads rows past the lane position, so a newly mapped page must read
+        // as zeros, never as another lane's evicted data.
+        let qsa_bytes = kv_slots * stride * hdx * 2;
+        let geom = if self.kv_sealkv {
+            let nsub = cfg.head_dim / 128;
+            let usable_blocks = sealkv_max_blocks(stride);
+            // Lazy only: pad the sealed stride to whole 2 MiB pages so every
+            // (slot, head) range is page-aligned and completely filled pages can
+            // be aliased between lanes (active-lane fork). Full mode keeps the
+            // stock stride — it maps everything, so padding would cost real memory.
+            let stride_blocks = if req.mode == crate::kv_vmm::Mode::Lazy {
+                page_aligned_stride_blocks(usable_blocks, nsub, self.sealkv_blk_bytes())
+            } else {
+                usable_blocks
+            };
+            let mut g = SealPoolGeom {
+                cap: stride,
+                slots: kv_slots,
+                nkv,
+                nsub,
+                blk_bytes: self.sealkv_blk_bytes(),
+                max_blocks: stride_blocks,
+                usable_blocks,
+                sink_cap: SEALKV_SINK_CAP,
+                blk_tokens: SEALKV_BLK_TOKENS,
+                hdx,
+                sealed_bases: vec![0; fa_layers],
+                qsa_bases: vec![0; fa_layers],
+            };
+            let sealed_bytes = kv_slots * nkv * g.head_stride_bytes();
+            for li in 0..fa_layers {
+                match vmm.reserve(sealed_bytes, true) {
+                    Ok(base) => g.sealed_bases[li] = base,
+                    Err(e) => return fallback(format!("a sealed plane could not be reserved ({e:#})")),
+                }
+                if qsa_on {
+                    match vmm.reserve(qsa_bytes, true) {
+                        Ok(base) => g.qsa_bases[li] = base,
+                        Err(e) => return fallback(format!("a QSA plane could not be reserved ({e:#})")),
+                    }
+                }
+            }
+            g.pool_geom()
+        } else {
+            let mut g = RowPoolGeom {
+                cap: stride,
+                slots: kv_slots,
+                nkv,
+                k_row_bytes: self.kv_k_elems_per_pos() * 2,
+                v_row_bytes: self.kv_v_elems_per_pos() * 2,
+                hdx,
+                k_bases: vec![0; fa_layers],
+                v_bases: vec![0; fa_layers],
+                qsa_bases: vec![0; fa_layers],
+            };
+            let k_bytes = kv_slots * nkv * stride * g.k_row_bytes;
+            let v_bytes = kv_slots * nkv * stride * g.v_row_bytes;
+            for li in 0..fa_layers {
+                match vmm.reserve(k_bytes, true) {
+                    Ok(base) => g.k_bases[li] = base,
+                    Err(e) => return fallback(format!("a K plane could not be reserved ({e:#})")),
+                }
+                match vmm.reserve(v_bytes, true) {
+                    Ok(base) => g.v_bases[li] = base,
+                    Err(e) => return fallback(format!("a V plane could not be reserved ({e:#})")),
+                }
+                if qsa_on {
+                    match vmm.reserve(qsa_bytes, true) {
+                        Ok(base) => g.qsa_bases[li] = base,
+                        Err(e) => return fallback(format!("a QSA plane could not be reserved ({e:#})")),
+                    }
+                }
+            }
+            g.pool_geom()
+        };
+        vmm.seal();
+        let floor = floor_extent(stride);
+        let mapped_rows = if req.mode == crate::kv_vmm::Mode::Full {
+            vec![stride; kv_slots]
+        } else {
+            if vmm.pool_pages() < geom.floor_pages() {
+                return fallback(format!(
+                    "the {} GiB pool cannot hold the {kv_slots} lanes' floor extents \
+                     ({:.2} GiB) — raise --kv-pool-gb",
+                    req.pool_bytes.unwrap_or(0) as f64 / 1e9,
+                    geom.floor_pages() as f64 * KV_POOL_PAGE as f64 / (1u64 << 30) as f64));
+            }
+            let _ = self.dev.bind_to_thread();
+            for slot in 0..kv_slots {
+                for (at, len) in geom.slot_ranges(slot, floor) {
+                    if let Err(e) = vmm.ensure(at, len) {
+                        return fallback(format!("the floor extent could not be mapped ({e:#})"));
+                    }
+                }
+            }
+            vec![floor; kv_slots]
+        };
+        crate::kv_vmm::note_engaged(req.mode);
+        use std::sync::atomic::Ordering::Relaxed;
+        crate::kv_vmm::POOL_BYTES.store(vmm.pool_bytes() as u64, Relaxed);
+        crate::kv_vmm::MAPPED_BYTES.store(vmm.mapped_bytes() as u64, Relaxed);
+        crate::kv_vmm::RESERVED_BYTES.store(vmm.reserved_bytes() as u64, Relaxed);
+        crate::reprintln!(
+            "[kv-vmm] Qwen4 {} position planes on CUDA virtual memory ({}: pool {:.2} GiB, \
+             reserved {:.2} GiB VA, mapped {:.2} GiB, {kv_slots} lanes x {stride} rows, \
+             floor {} rows/lane)",
+            if self.kv_sealkv { "SealKV" } else { "row-major KV" },
+            if req.mode == crate::kv_vmm::Mode::Lazy { "lazy" } else { "full" },
+            vmm.pool_bytes() as f64 / (1u64 << 30) as f64,
+            vmm.reserved_bytes() as f64 / (1u64 << 30) as f64,
+            vmm.mapped_bytes() as f64 / (1u64 << 30) as f64,
+            extent_rows(KV_POOL_FLOOR_ROWS, stride));
+        Some(Box::new(KvPool { vmm: std::sync::Mutex::new(vmm), geom, mapped_rows }))
+    }
+
+    /// True when this state's positional planes are pool-backed and mapped on demand.
+    pub fn kv_pool_lazy(&self, state: &BatchGpuState) -> bool {
+        state.kv_pool.as_ref().map_or(false, |p| p.lazy())
+    }
+
+    /// Rows currently mapped for `slot` (0 when the pool is off).
+    pub fn kv_pool_mapped_rows(&self, state: &BatchGpuState, slot: usize) -> usize {
+        state.kv_pool.as_ref()
+            .and_then(|p| p.mapped_rows.get(slot).copied()).unwrap_or(0)
+    }
+
+    /// Unmapped pages left in the lazy pool (None = no lazy pool).
+    pub fn kv_pool_free_pages(&self, state: &BatchGpuState) -> Option<usize> {
+        let p = state.kv_pool.as_ref()?;
+        let g = p.vmm.lock().unwrap();
+        (g.mode() == crate::kv_vmm::Mode::Lazy).then(|| g.free_pages())
+    }
+
+    /// Pages `kv_pool_ensure(slot, rows)` would map right now (dry run, union-exact).
+    pub fn kv_pool_pages_needed(&self, state: &BatchGpuState, slot: usize, rows: usize) -> usize {
+        let Some(p) = state.kv_pool.as_ref() else { return 0 };
+        let want = super::kv_pool_geom::extent_rows(rows, p.geom.cap());
+        if want <= p.mapped_rows.get(slot).copied().unwrap_or(0) {
+            return 0;
+        }
+        let g = p.vmm.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            return 0;
+        }
+        g.pages_needed_union(&p.geom.slot_ranges(slot, want)).unwrap_or(usize::MAX)
+    }
+
+    /// Whether a `rows`-token lane plus every other lane's floor fits the pool at all
+    /// (the admission "can this prompt ever run" test; true when the pool is off/full).
+    pub fn kv_pool_fits_alone(&self, state: &BatchGpuState, rows: usize) -> bool {
+        let Some(p) = state.kv_pool.as_ref() else { return true };
+        let g = p.vmm.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            return true;
+        }
+        p.geom.fits_alone(rows, g.pool_pages())
+    }
+
+    /// Map `slot`'s positional planes out to `rows` (plus margin/grid). Transactional:
+    /// if the pool cannot cover the whole extent, nothing is mapped and the error is
+    /// the `kv_vmm::is_exhausted` shape the scheduler's eviction loop keys on.
+    pub fn kv_pool_ensure(&self, state: &mut BatchGpuState, slot: usize, rows: usize)
+        -> anyhow::Result<()>
+    {
+        let Some(p) = state.kv_pool.as_mut() else { return Ok(()) };
+        anyhow::ensure!(slot < p.mapped_rows.len(),
+            "kv-vmm: slot {slot} >= pooled slots {}", p.mapped_rows.len());
+        let want = super::kv_pool_geom::extent_rows(rows, p.geom.cap());
+        if want <= p.mapped_rows.get(slot).copied().unwrap_or(0) {
+            return Ok(());
+        }
+        let ranges = p.geom.slot_ranges(slot, want);
+        let mut g = p.vmm.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            p.mapped_rows[slot] = p.geom.cap();
+            return Ok(());
+        }
+        let need = g.pages_needed_union(&ranges)?;
+        if need > g.free_pages() {
+            anyhow::bail!("kv-vmm: pool exhausted (need {need} pages, {} free)", g.free_pages());
+        }
+        let _ = self.dev.bind_to_thread();
+        for (at, len) in ranges {
+            g.ensure(at, len)?;
+        }
+        p.mapped_rows[slot] = want;
+        crate::kv_vmm::MAPPED_BYTES.store(
+            g.mapped_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Hand `slot`'s pages past `keep_rows` back to the pool (the floor extent always
+    /// stays mapped). Synchronizes first: no queued kernel may still read those rows.
+    /// The caller must have archived/invalidated the slot's cached prefix BEFORE this
+    /// call — the pages' contents are gone afterwards.
+    pub fn kv_pool_truncate(&self, state: &mut BatchGpuState, slot: usize, keep_rows: usize)
+        -> anyhow::Result<()>
+    {
+        let Some(p) = state.kv_pool.as_mut() else { return Ok(()) };
+        anyhow::ensure!(slot < p.mapped_rows.len(),
+            "kv-vmm: slot {slot} >= pooled slots {}", p.mapped_rows.len());
+        let keep = super::kv_pool_geom::extent_rows(
+            keep_rows.max(super::kv_pool_geom::KV_POOL_FLOOR_ROWS), p.geom.cap());
+        if keep >= p.mapped_rows.get(slot).copied().unwrap_or(0) {
+            return Ok(());
+        }
+        let ranges = p.geom.slot_drop_ranges(slot, keep);
+        let mut g = p.vmm.lock().unwrap();
+        if g.mode() == crate::kv_vmm::Mode::Full {
+            return Ok(());
+        }
+        let _ = self.dev.bind_to_thread();
+        self.dev.synchronize().map_err(|e| anyhow::anyhow!("kv-vmm truncate sync: {e:?}"))?;
+        self.sync_stream();
+        // Publish the reduced extent BEFORE the first unmap (EXL3 rule): if an unmap
+        // fails part-way, the next ensure must not fast-path over rows already gone.
+        p.mapped_rows[slot] = keep;
+        for (at, len) in ranges {
+            g.drop_range(at, len)?;
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(
+            g.mapped_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// The source slot's sealed frontier (positions below it are sealed and
+    /// immutable); 0 when SealKV is off.
+    pub fn sealkv_seal_end(&self, state: &BatchGpuState, slot: usize) -> usize {
+        state.sealkv_seal_end_host.get(slot).copied().unwrap_or(0)
+    }
+
+    /// Completely filled pages an active-lane fork of `reuse` tokens from
+    /// `src` into `dst` would alias (0 when the lazy pool is off). Dry run
+    /// for the admission gate: those pages need no new pool allocation.
+    pub fn kv_pool_alias_shared_pages(
+        &self, state: &BatchGpuState, src: usize, dst: usize, reuse: usize, seal_end: usize,
+    ) -> usize {
+        let Some(p) = state.kv_pool.as_ref() else { return 0 };
+        if p.vmm.lock().unwrap().mode() != crate::kv_vmm::Mode::Lazy {
+            return 0;
+        }
+        p.geom.alias_plan(src, dst, reuse, seal_end).shared_pages()
+    }
+
+    /// Write barrier for slot reuse: unmap every aliased page `slot` would
+    /// write when resuming at `keep_rows` (including the straddling page at
+    /// the kept prefix), leaving them for `kv_pool_ensure` to refill with
+    /// private pages. Aliased pages wholly inside the kept prefix stay
+    /// shared — the suffix never writes them. No-op (and no sync) when the
+    /// slot holds no aliased pages past `keep_rows`.
+    pub fn kv_pool_privatize_past(
+        &self, state: &mut BatchGpuState, slot: usize, keep_rows: usize,
+    ) -> anyhow::Result<usize> {
+        self.kv_pool_privatize_past_split(state, slot, keep_rows, keep_rows)
+    }
+
+    /// `kv_pool_privatize_past` with separate sealed/QSA keep rows. The sealed
+    /// keep can be the 16-aligned boundary below the resume point: when the
+    /// seal frontier already passed it, suffix prefill reseals the partial
+    /// block containing the resume point, writing sealed bytes from that
+    /// boundary on. A straddling aliased page also holds kept-prefix bytes
+    /// before the write start; those are copy-on-write preserved into the
+    /// fresh private page instead of being zeroed by the refill.
+    pub fn kv_pool_privatize_past_split(
+        &self, state: &mut BatchGpuState, slot: usize,
+        sealed_keep_rows: usize, qsa_keep_rows: usize,
+    ) -> anyhow::Result<usize> {
+        let Some(p) = state.kv_pool.as_mut() else { return Ok(0) };
+        anyhow::ensure!(slot < p.mapped_rows.len(),
+            "kv-vmm: slot {slot} >= pooled slots {}", p.mapped_rows.len());
+        let ranges = p.geom.slot_write_ranges_past(slot, sealed_keep_rows, qsa_keep_rows);
+        let mut g = p.vmm.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy {
+            return Ok(0);
+        }
+        let shared: usize = ranges.iter()
+            .map(|&(at, len)| g.shared_pages_touched(at, len).unwrap_or(0))
+            .sum();
+        if shared == 0 {
+            return Ok(0);
+        }
+        let _ = self.dev.bind_to_thread();
+        self.dev.synchronize().map_err(|e| anyhow::anyhow!("kv-vmm privatize sync: {e:?}"))?;
+        self.sync_stream();
+        // The extent bookkeeping no longer describes the mapping (shared pages
+        // past the keep rows are gone, possibly inside the floor extent); reset
+        // it to zero so the next ensure rescans and refills exactly the missing
+        // private pages instead of fast-pathing over unmapped rows.
+        p.mapped_rows[slot] = 0;
+        let page = super::kv_pool_geom::KV_POOL_PAGE as u64;
+        let stream = self.stream.stream;
+        let mut n = 0usize;
+        for (at, len) in ranges {
+            // COW: an aliased page straddling the write start holds kept
+            // prefix bytes before `at`; stage them, unmap, refill private,
+            // and copy them back.
+            let cow = if at % page != 0 && g.is_shared_page(at) {
+                let page_at = at - at % page;
+                let keep_b = (at - page_at) as usize;
+                let staging = self.dev.alloc_zeros::<u8>(keep_b)
+                    .map_err(|e| anyhow::anyhow!("kv-vmm privatize COW staging: {e:?}"))?;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        *staging.device_ptr(), page_at, keep_b, stream)?;
+                }
+                self.sync_stream();
+                Some((page_at, keep_b, staging))
+            } else {
+                None
+            };
+            n += g.privatize_range(at, len)?;
+            if let Some((page_at, keep_b, staging)) = cow {
+                g.ensure(page_at, page as usize)?;
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        page_at, *staging.device_ptr(), keep_b, stream)?;
+                }
+                self.sync_stream();
+            }
+        }
+        crate::kv_vmm::MAPPED_BYTES.store(
+            g.mapped_bytes() as u64, std::sync::atomic::Ordering::Relaxed);
+        crate::kv_vmm::SHARED_PAGES.store(
+            g.shared_mappings() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(n)
+    }
+
+    /// Alias the completely filled pages of `[0, reuse)` from the active
+    /// source slot into `dst` (see `kv_pool_geom::PoolGeom::alias_plan`).
+    /// The caller archives `dst`'s cached prefix first; this privatizes
+    /// whatever aliased pages `dst` still holds, then maps the shared pages.
+    /// Partial tail bytes are NOT copied here — the caller maps room for
+    /// `reuse` (evicting idle slots if needed) and then calls
+    /// `kv_pool_copy_fork_tail`. On error the destination is left unaliased.
+    pub fn kv_pool_alias_fork(
+        &self, state: &mut BatchGpuState, src: usize, dst: usize, reuse: usize, seal_end: usize,
+    ) -> anyhow::Result<super::kv_pool_geom::AliasPlan> {
+        anyhow::ensure!(src != dst, "kv-vmm: alias fork source == destination slot {src}");
+        self.kv_pool_privatize_past(state, dst, 0)?;
+        let Some(p) = state.kv_pool.as_mut() else {
+            anyhow::bail!("kv-vmm: alias fork without a pool");
+        };
+        let plan = p.geom.alias_plan(src, dst, reuse, seal_end);
+        anyhow::ensure!(plan.shared_pages() > 0,
+            "kv-vmm: alias fork of {reuse} tokens has no completely filled page to share");
+        let mut g = p.vmm.lock().unwrap();
+        anyhow::ensure!(g.mode() == crate::kv_vmm::Mode::Lazy,
+            "kv-vmm: alias fork is lazy-pool only");
+        let _ = self.dev.bind_to_thread();
+        self.dev.synchronize().map_err(|e| anyhow::anyhow!("kv-vmm alias sync: {e:?}"))?;
+        self.sync_stream();
+        p.mapped_rows[dst] = 0;
+        // Every slot permanently holds its floor extent in private pages, and
+        // alias_range requires the destination pages unmapped. Hand the
+        // destination's private pages under the shared ranges back first
+        // (privatize_past only unmaps aliased pages; it keeps private ones).
+        for r in &plan.ranges {
+            if r.shared_len > 0 {
+                g.drop_range(r.dst_at, r.shared_len)?;
+            }
+        }
+        let mut done: Vec<(u64, usize)> = Vec::new();
+        for r in &plan.ranges {
+            if r.shared_len == 0 {
+                continue;
+            }
+            match g.alias_range(r.src_at, r.dst_at, r.shared_len) {
+                Ok(_) => done.push((r.dst_at, r.shared_len)),
+                Err(e) => {
+                    for (at, len) in done {
+                        let _ = g.drop_range(at, len);
+                    }
+                    crate::kv_vmm::SHARED_PAGES.store(
+                        g.shared_mappings() as u64, std::sync::atomic::Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        crate::kv_vmm::SHARED_PAGES.store(
+            g.shared_mappings() as u64, std::sync::atomic::Ordering::Relaxed);
+        Ok(plan)
+    }
+
+    /// Undo `kv_pool_alias_fork` (the fork could not get room for its private
+    /// tail): drop the destination's aliased mappings. The source lane and
+    /// the physical pages are untouched.
+    pub fn kv_pool_alias_rollback(
+        &self, state: &mut BatchGpuState, dst: usize, plan: &super::kv_pool_geom::AliasPlan,
+    ) {
+        let Some(p) = state.kv_pool.as_mut() else { return };
+        let mut g = p.vmm.lock().unwrap();
+        if g.mode() != crate::kv_vmm::Mode::Lazy {
+            return;
+        }
+        let _ = self.dev.bind_to_thread();
+        let _ = self.dev.synchronize();
+        self.sync_stream();
+        p.mapped_rows[dst] = 0;
+        for r in &plan.ranges {
+            if r.shared_len > 0 {
+                let _ = g.drop_range(r.dst_at, r.shared_len);
+            }
+        }
+        crate::kv_vmm::SHARED_PAGES.store(
+            g.shared_mappings() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Finish an alias fork after room for `reuse` is mapped on `dst`: copy
+    /// each range's partial tail bytes, the sink/tail rings, and set the
+    /// destination seal frontier. Stream-ordered async copies, like
+    /// `copy_prefix_slot_range`; the GDN/PLE checkpoint copy is the caller's.
+    pub fn kv_pool_copy_fork_tail(
+        &self, state: &mut BatchGpuState, src: usize, dst: usize, reuse: usize,
+        seal_end: usize, plan: &super::kv_pool_geom::AliasPlan,
+    ) -> anyhow::Result<()> {
+        let cfg = &self.cfg;
+        let nkv = self.eff_num_kv_heads();
+        let hd = cfg.head_dim;
+        let stream = self.stream.stream;
+        for r in &plan.ranges {
+            if r.copy_len > 0 {
+                unsafe {
+                    cudarc::driver::result::memcpy_dtod_async(
+                        r.dst_at + r.shared_len as u64,
+                        r.src_at + r.shared_len as u64,
+                        r.copy_len, stream)?;
+                }
+            }
+        }
+        if !self.kv_sealkv {
+            // Row-major: the range copies above are the whole tail. Rows
+            // before reuse are immutable, rows from reuse on are overwritten
+            // by this lane's own suffix prefill; no sink/tail/seal frontier.
+            return Ok(());
+        }
+        // Sink (immutable prefix) and tail ring (the unsealed frontier the
+        // destination sealer will seal from) are per-slot stock allocations.
+        for (li, lt) in cfg.layer_types.iter().enumerate() {
+            if !matches!(lt, LayerType::FullAttention) {
+                continue;
+            }
+            let sl = state.sealkv_layers[li].as_ref().expect("sealkv layer");
+            let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
+            let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
+            unsafe {
+                cudarc::driver::result::memcpy_dtod_async(
+                    *sl.k_sink.device_ptr() + (dst * sink_b) as u64,
+                    *sl.k_sink.device_ptr() + (src * sink_b) as u64, sink_b, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *sl.v_sink.device_ptr() + (dst * sink_b) as u64,
+                    *sl.v_sink.device_ptr() + (src * sink_b) as u64, sink_b, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *sl.k_tail.device_ptr() + (dst * tail_b) as u64,
+                    *sl.k_tail.device_ptr() + (src * tail_b) as u64, tail_b, stream)?;
+                cudarc::driver::result::memcpy_dtod_async(
+                    *sl.v_tail.device_ptr() + (dst * tail_b) as u64,
+                    *sl.v_tail.device_ptr() + (src * tail_b) as u64, tail_b, stream)?;
+            }
+        }
+        // The sealed prefix is capped at reuse: [sink, reuse) is the shared
+        // prompt's K/V, and [reuse, ...] is written by this lane's own suffix
+        // prefill into its tail ring, overwriting the copied source tail —
+        // sealed blocks past reuse hold the source's generated tokens and
+        // must never be read here. When the source frontier already passed
+        // reuse, the partial block containing reuse was sealed there; rewind
+        // to the 16-aligned boundary below reuse so its remainder is restored
+        // from the copied sealed block into the tail ring (the copied tail
+        // entries for it may long since have been overwritten in the source),
+        // and suffix prefill reseals that block from the restored remainder.
+        if seal_end > reuse {
+            self.sealkv_set_seal_end(state, dst, seal_end);
+            self.sealkv_rewind_slot(state, dst, reuse);
+        } else {
+            self.sealkv_set_seal_end(state, dst, seal_end);
+        }
+        Ok(())
+    }
+}
+
+impl GpuModel {
+    pub fn new_batch_state(&self, kv_slots: usize, state_slots: usize, max_seq_len: usize) -> BatchGpuState {
+        self.new_batch_state_pooled(kv_slots, state_slots, max_seq_len, None)
+    }
+
+    /// `new_batch_state` with an optional shared KV pool behind the positional planes
+    /// (SealKV sealed+QSA, or row-major K/V+QSA for every other KV dtype; serving
+    /// scheduler only, benches/probes keep the stock allocation).
+    /// A pool that cannot engage falls back to stock inside `try_kv_pool`.
+    pub fn new_batch_state_pooled(&self, kv_slots: usize, state_slots: usize, max_seq_len: usize,
+                                  pool_req: Option<KvPoolRequest>) -> BatchGpuState {
+        let cfg = &self.cfg;
         let stride = max_seq_len;
+        // Build the pool (reserves + floor mapping) BEFORE any plane slice exists, so a
+        // failure anywhere falls back to the stock allocation with nothing half-built.
+        let kv_pool = pool_req.and_then(|req| self.try_kv_pool(kv_slots, stride, req));
+        let mut fa_ord = 0usize; // full-attention layer ordinal (pool plane index)
         let mut k_cache = vec![];
         let mut v_cache = vec![];
         let mut sealkv_layers = vec![];
@@ -100,7 +644,12 @@ impl GpuModel {
                         let hd = cfg.head_dim;
                         assert!(hd % 128 == 0 && hd <= 512, "SealKV needs head_dim % 128 == 0 and <= 512 (got {hd})");
                         let nsub = hd / 128;
-                        let max_blocks = sealkv_max_blocks(stride);
+                        // Pooled states carry the pool geometry's stride (page-padded
+                        // under lazy); the descriptor and every head-stride computation
+                        // must agree with the reserved plane layout.
+                        let max_blocks = kv_pool.as_ref()
+                            .and_then(|p| p.geom.seal_max_blocks)
+                            .unwrap_or_else(|| sealkv_max_blocks(stride));
                         let blk_bytes = self.sealkv_blk_bytes();
                         let sink_elems = kv_slots * nkv * SEALKV_SINK_CAP * hd;
                         let tail_elems = kv_slots * nkv * SEALKV_TAIL_CAP * hd;
@@ -109,7 +658,18 @@ impl GpuModel {
                         let v_sink = self.dev.alloc_zeros::<half::bf16>(sink_elems).unwrap();
                         let k_tail = self.dev.alloc_zeros::<half::bf16>(tail_elems).unwrap();
                         let v_tail = self.dev.alloc_zeros::<half::bf16>(tail_elems).unwrap();
-                        let sealed_buf = self.dev.alloc_zeros::<u8>(sealed_bytes).unwrap();
+                        // Pooled: an upgraded pointer over the VMM reservation (identical
+                        // VA layout; BatchGpuState::drop leaks the handle, the pool owns
+                        // the pages). Stock: the plain allocation, as before.
+                        let sealed_buf = match kv_pool.as_ref() {
+                            Some(p) => unsafe {
+                                self.dev.upgrade_device_ptr::<u8>(
+                                    p.geom.plane_base(
+                                        super::kv_pool_geom::PlaneRole::Sealed, fa_ord),
+                                    sealed_bytes)
+                            },
+                            None => self.dev.alloc_zeros::<u8>(sealed_bytes).unwrap(),
+                        };
                         let desc_host: [u64; 8] = [
                             *k_sink.device_ptr() as u64,
                             *v_sink.device_ptr() as u64,
@@ -129,14 +689,29 @@ impl GpuModel {
                     } else {
                         let k_per_pos = self.kv_k_elems_per_pos();
                         let v_per_pos = self.kv_v_elems_per_pos();
-                        let k_bytes = kv_slots * self.eff_num_kv_heads() * stride * k_per_pos;
-                        let v_bytes = kv_slots * self.eff_num_kv_heads() * stride * v_per_pos;
-                        k_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(k_bytes).unwrap()));
-                        v_cache.push(Some(self.dev.alloc_zeros::<half::bf16>(v_bytes).unwrap()));
+                        let k_elems = kv_slots * self.eff_num_kv_heads() * stride * k_per_pos;
+                        let v_elems = kv_slots * self.eff_num_kv_heads() * stride * v_per_pos;
+                        // Pooled: upgraded pointers over the VMM reservations
+                        // (identical VA layout; Drop leaks the handles, the pool
+                        // owns the pages). Stock: plain allocations, as before.
+                        let (k_slice, v_slice) = match kv_pool.as_ref() {
+                            Some(p) => unsafe {
+                                use super::kv_pool_geom::PlaneRole;
+                                (self.dev.upgrade_device_ptr::<half::bf16>(
+                                     p.geom.plane_base(PlaneRole::K, fa_ord), k_elems),
+                                 self.dev.upgrade_device_ptr::<half::bf16>(
+                                     p.geom.plane_base(PlaneRole::V, fa_ord), v_elems))
+                            },
+                            None => (self.dev.alloc_zeros::<half::bf16>(k_elems).unwrap(),
+                                     self.dev.alloc_zeros::<half::bf16>(v_elems).unwrap()),
+                        };
+                        k_cache.push(Some(k_slice));
+                        v_cache.push(Some(v_slice));
                         sealkv_layers.push(None);
                     }
                     conv_state.push(None); s_state.push(None);
                     kv_mirror.push((0..kv_slots).map(|_| None).collect());   // E2 Fix 2: allocated per slot, lazily
+                    fa_ord += 1;
                 }
                 LayerType::LinearAttention => {
                     // TP=2 mixer-sharded: each box holds only its half of the GDN heads, so the conv and
@@ -181,10 +756,23 @@ impl GpuModel {
         } else { (None, None) };
         // qwen4_exp QSA: one raw-key cache per full-attention layer when the indexer is live at this
         // context length (kv_stride > budget+ratio-1; below it every block is selected — dense).
+        // Pooled states take the upgraded VMM pointer instead (same layout).
+        let mut qsa_ord = 0usize;
         let qsa_keys: Vec<Option<B>> = cfg.layer_types.iter().map(|lt| {
-            if matches!(lt, LayerType::FullAttention) && self.qsa_enabled(stride) {
-                Some(self.dev.alloc_zeros::<half::bf16>(kv_slots * stride * cfg.indexer_head_dim).unwrap())
-            } else { None }
+            if matches!(lt, LayerType::FullAttention) {
+                let ord = qsa_ord;
+                qsa_ord += 1;
+                if self.qsa_enabled(stride) {
+                    let elems = kv_slots * stride * cfg.indexer_head_dim;
+                    return Some(match kv_pool.as_ref() {
+                        Some(p) if p.geom.qsa_base(ord) != 0 => unsafe {
+                            self.dev.upgrade_device_ptr::<half::bf16>(p.geom.qsa_base(ord), elems)
+                        },
+                        _ => self.dev.alloc_zeros::<half::bf16>(elems).unwrap(),
+                    });
+                }
+            }
+            None
         }).collect();
         BatchGpuState {
             k_cache, v_cache, sealkv_layers, sealkv_seal_end_dev, sealkv_seal_end_host, kv_slots,
@@ -197,6 +785,7 @@ impl GpuModel {
             qsa_keys,
             frontier_replay: (0..kv_slots).map(|_| None).collect(),
             frontier_replay_slots: 0,
+            kv_pool,
         }
     }
 
@@ -209,19 +798,32 @@ impl GpuModel {
         for opt in state.s_state.iter_mut() {
             if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
         }
-        for opt in state.k_cache.iter_mut() {
-            if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
+        // Lazy pool: positional planes are mostly UNMAPPED VA — a whole-plane
+        // memset would fault. Fresh pool pages are zero-filled on map
+        // (reserve(zero=true)), which is exactly the state this memset
+        // establishes stock-side.
+        if !self.kv_pool_lazy(state) {
+            for opt in state.k_cache.iter_mut() {
+                if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
+            }
+            for opt in state.v_cache.iter_mut() {
+                if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
+            }
         }
-        for opt in state.v_cache.iter_mut() {
-            if let Some(s) = opt { self.dev.memset_zeros(s).unwrap(); }
-        }
+        // Lazy pool: sealed_buf is mostly UNMAPPED VA — a whole-plane memset would
+        // fault. Fresh pool pages are zero-filled on map (reserve(zero=true)), which
+        // is exactly the state this memset establishes stock-side. Full pool maps
+        // everything, so the memset runs and parity is literal.
+        let pool_lazy = self.kv_pool_lazy(state);
         for opt in state.sealkv_layers.iter_mut() {
             if let Some(sl) = opt {
                 self.dev.memset_zeros(&mut sl.k_sink).unwrap();
                 self.dev.memset_zeros(&mut sl.v_sink).unwrap();
                 self.dev.memset_zeros(&mut sl.k_tail).unwrap();
                 self.dev.memset_zeros(&mut sl.v_tail).unwrap();
-                self.dev.memset_zeros(&mut sl.sealed_buf).unwrap();
+                if !pool_lazy {
+                    self.dev.memset_zeros(&mut sl.sealed_buf).unwrap();
+                }
             }
         }
         if let Some(end_dev) = state.sealkv_seal_end_dev.as_mut() {
@@ -314,28 +916,34 @@ impl GpuModel {
                                         cudarc::driver::sys::cuMemsetD8Async((*sl.v_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
                                         cudarc::driver::sys::cuMemsetD8Async((*sl.k_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
                                         cudarc::driver::sys::cuMemsetD8Async((*sl.v_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
-                                        cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                                        // Lazy pool: the slot's sealed plane is mostly unmapped VA;
+                                        // fresh pages zero on map, reused pages are write-before-read
+                                        // (the stock default this escape hatch overrides). Never memset
+                                        // unmapped rows.
+                                        if !self.kv_pool_lazy(state) {
+                                            cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                                        }
                                     }
                                 }
                             }
                         } else {
-                        let k_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
-                                      else if self.kv_k8v4 { nkv * kv_stride * self.kv_k_row_bytes(hd) }
-                                      else if self.kv_quant { nkv * kv_stride * self.kvq_row_bytes(hd) }
-                                      else { nkv * kv_stride * hd * 2 };
-                        let v_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
-                                      else if self.kv_k8v4 || self.kv_quant { nkv * kv_stride * self.kvq_row_bytes(hd) }
-                                      else { nkv * kv_stride * hd * 2 };
-                        unsafe {
-                            if let Some(s) = state.k_cache[li].as_ref() {
-                                let ptr = *s.device_ptr() as u64 + (slot * k_bytes) as u64;
-                                cudarc::driver::sys::cuMemsetD8Async(
-                                    ptr as cudarc::driver::sys::CUdeviceptr, 0, k_bytes, stream);
-                            }
-                            if let Some(s) = state.v_cache[li].as_ref() {
-                                let ptr = *s.device_ptr() as u64 + (slot * v_bytes) as u64;
-                                cudarc::driver::sys::cuMemsetD8Async(
-                                    ptr as cudarc::driver::sys::CUdeviceptr, 0, v_bytes, stream);
+                        let k_bytes = nkv * kv_stride * self.kv_k_elems_per_pos() * 2;
+                        let v_bytes = nkv * kv_stride * self.kv_v_elems_per_pos() * 2;
+                        // Lazy pool: the slot plane is mostly unmapped VA;
+                        // fresh pages zero on map, reused pages are
+                        // write-before-read. Never memset unmapped rows.
+                        if !self.kv_pool_lazy(state) {
+                            unsafe {
+                                if let Some(s) = state.k_cache[li].as_ref() {
+                                    let ptr = *s.device_ptr() as u64 + (slot * k_bytes) as u64;
+                                    cudarc::driver::sys::cuMemsetD8Async(
+                                        ptr as cudarc::driver::sys::CUdeviceptr, 0, k_bytes, stream);
+                                }
+                                if let Some(s) = state.v_cache[li].as_ref() {
+                                    let ptr = *s.device_ptr() as u64 + (slot * v_bytes) as u64;
+                                    cudarc::driver::sys::cuMemsetD8Async(
+                                        ptr as cudarc::driver::sys::CUdeviceptr, 0, v_bytes, stream);
+                                }
                             }
                         }
                         }
@@ -368,7 +976,11 @@ impl GpuModel {
                             cudarc::driver::sys::cuMemsetD8Async((*sl.v_sink.device_ptr() as u64 + (slot * sink_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, sink_b, stream);
                             cudarc::driver::sys::cuMemsetD8Async((*sl.k_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
                             cudarc::driver::sys::cuMemsetD8Async((*sl.v_tail.device_ptr() as u64 + (slot * tail_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, tail_b, stream);
-                            cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                            // Audit mode never engages the pool; guard anyway so a pooled
+                            // state can never memset unmapped VA through this path.
+                            if !self.kv_pool_lazy(state) {
+                                cudarc::driver::sys::cuMemsetD8Async((*sl.sealed_buf.device_ptr() as u64 + (slot * seal_b) as u64) as cudarc::driver::sys::CUdeviceptr, 0, seal_b, stream);
+                            }
                         }
                     }
                 }
@@ -377,23 +989,20 @@ impl GpuModel {
         }
         for (li, lt) in self.cfg.layer_types.iter().enumerate() {
             if !matches!(lt, LayerType::FullAttention) { continue; }
-            let k_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
-                          else if self.kv_k8v4 { nkv * kv_stride * self.kv_k_row_bytes(hd) }
-                          else if self.kv_quant { nkv * kv_stride * self.kvq_row_bytes(hd) }
-                          else { nkv * kv_stride * hd * 2 };
-            let v_bytes = if self.kv_tq { nkv * kv_stride * self.tq_row_bytes() }
-                          else if self.kv_k8v4 || self.kv_quant { nkv * kv_stride * self.kvq_row_bytes(hd) }
-                          else { nkv * kv_stride * hd * 2 };
-            unsafe {
-                if let Some(s) = state.k_cache[li].as_ref() {
-                    let ptr = *s.device_ptr() as u64 + (slot * k_bytes) as u64;
-                    cudarc::driver::sys::cuMemsetD8Async(
-                        ptr as cudarc::driver::sys::CUdeviceptr, 0, k_bytes, stream);
-                }
-                if let Some(s) = state.v_cache[li].as_ref() {
-                    let ptr = *s.device_ptr() as u64 + (slot * v_bytes) as u64;
-                    cudarc::driver::sys::cuMemsetD8Async(
-                        ptr as cudarc::driver::sys::CUdeviceptr, 0, v_bytes, stream);
+            let k_bytes = nkv * kv_stride * self.kv_k_elems_per_pos() * 2;
+            let v_bytes = nkv * kv_stride * self.kv_v_elems_per_pos() * 2;
+            if !self.kv_pool_lazy(state) {
+                unsafe {
+                    if let Some(s) = state.k_cache[li].as_ref() {
+                        let ptr = *s.device_ptr() as u64 + (slot * k_bytes) as u64;
+                        cudarc::driver::sys::cuMemsetD8Async(
+                            ptr as cudarc::driver::sys::CUdeviceptr, 0, k_bytes, stream);
+                    }
+                    if let Some(s) = state.v_cache[li].as_ref() {
+                        let ptr = *s.device_ptr() as u64 + (slot * v_bytes) as u64;
+                        cudarc::driver::sys::cuMemsetD8Async(
+                            ptr as cudarc::driver::sys::CUdeviceptr, 0, v_bytes, stream);
+                    }
                 }
             }
         }
@@ -1325,11 +1934,12 @@ impl GpuModel {
         let nkv = self.eff_num_kv_heads();
         let hd = cfg.head_dim;
         let stream = self.stream.stream;
-        let seal_end = if self.kv_sealkv {
-            state.sealkv_seal_end_host.get(src_kv_slot).copied().unwrap_or(0).min(pos_len)
+        let src_seal_end = if self.kv_sealkv {
+            state.sealkv_seal_end_host.get(src_kv_slot).copied().unwrap_or(0)
         } else {
             0
         };
+        let seal_end = src_seal_end.min(pos_len);
         for (li, lt) in cfg.layer_types.iter().enumerate() {
             if !matches!(lt, LayerType::FullAttention) {
                 continue;
@@ -1339,7 +1949,9 @@ impl GpuModel {
                 let nsub = hd / 128;
                 let sink_b = nkv * SEALKV_SINK_CAP * hd * 2;
                 let tail_b = nkv * SEALKV_TAIL_CAP * hd * 2;
-                let nblk = seal_end.saturating_sub(SEALKV_SINK_CAP) / 16;
+                // Ceil: include the partial block containing pos_len so the
+                // rewind below can restore its remainder into the tail ring.
+                let nblk = seal_end.saturating_sub(SEALKV_SINK_CAP).div_ceil(16);
                 unsafe {
                     cudarc::driver::result::memcpy_dtod_async(
                         *sl.k_sink.device_ptr() + (dst_kv_slot * sink_b) as u64,
@@ -1392,9 +2004,16 @@ impl GpuModel {
             }
         }
         if self.kv_sealkv {
-            self.sealkv_set_seal_end(state, dst_kv_slot, seal_end);
-            if seal_end > pos_len {
+            // Sealed prefix capped at pos_len (shared prompt); past it the
+            // destination's own suffix prefill overwrites the copied tail.
+            // If the source frontier passed pos_len, rewind to the aligned
+            // boundary below it, restoring the partial-block remainder from
+            // the copied sealed block into the tail ring for resealing.
+            if src_seal_end > pos_len {
+                self.sealkv_set_seal_end(state, dst_kv_slot, src_seal_end);
                 self.sealkv_rewind_slot(state, dst_kv_slot, pos_len);
+            } else {
+                self.sealkv_set_seal_end(state, dst_kv_slot, seal_end);
             }
         }
         Ok(())
