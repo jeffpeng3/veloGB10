@@ -478,6 +478,8 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
         KM::K8v4 => ((hd / 16) as f64 * 32.0 / (2.0 * hd as f64), true),
         // k8v8: 20 B per 16 elems on BOTH channels = 40/32 = 1.25 B/elem (vs bf16 2.0).
         KM::K8v8 => (1.25, true),
+        // nvfp4: 144 B row per 256 elems both channels = 0.5625 B/elem (4.5 bpw).
+        KM::Nvfp4 => (0.5625, true),
         KM::Tq => {
             let row = if gb10_inference::opts::var(gb10_inference::opt!("kv-tq")).ok().as_deref() == Some("3") { 118.0 } else { 102.0 };
             (row / (2.0 * hd as f64), true)
@@ -487,7 +489,24 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
     };
     let kv_per_slot = fa_layers as f64 * 2.0 * nkv as f64 * hd as f64 * elem_b;
     let slots = (max_batch as u64 + 1).max(1);
-    let kv = kv_per_slot * max_seq_len as f64 * slots as f64;
+    // Shared KV pool (--kv-pool lazy, TP=1): the positional planes (SealKV
+    // sealed+QSA, row-major K+V+QSA) draw from ONE fixed pool instead of
+    // lanes x window; SealKV sink/tail rings stay per-lane. NOTE: this report
+    // runs before the state (and pool) is built, so it prices the ASKED mode;
+    // if the pool cannot engage it falls back to per-lane allocation (one-line
+    // notice + velogb10_kv_vmm_fallback) and actual KV is lanes x window.
+    let kv_pool_lazy = !tp
+        && gb10_inference::kv_vmm::requested_mode() == Some(gb10_inference::kv_vmm::Mode::Lazy);
+    let kv = if kv_pool_lazy {
+        let pool = gb10_inference::kv_vmm::pool_bytes_from_opts().unwrap_or(0) as f64;
+        let rings = if kv_mode.is_sealkv() {
+            fa_layers as f64 * 2.0 * nkv as f64 * hd as f64 * 2.0
+                * (128.0 + 2048.0) * slots as f64
+        } else { 0.0 };
+        pool + rings
+    } else {
+        kv_per_slot * max_seq_len as f64 * slots as f64
+    };
 
     // Startup calibration transient: one KV slot at the top context bucket (freed after timing),
     // same dtype as the serving cache.
@@ -511,7 +530,7 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
             .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()))
         .map(|kb| kb * 1024).unwrap_or(0);
     let fmt = |b: f64| format!("{b:.1}");
-    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
+    let kv_label = match kv_mode { KM::Bf16 => "bf16", KM::Q4 => "q4", KM::Tq => "tq", KM::K8v4 => "k8v4", KM::K8v8 => "k8v8", KM::Nvfp4 => "nvfp4", KM::SealKvK4v2 => "sealkv-k4v2", KM::SealKvK2v2 => "sealkv-k2v2" };
     let dbg_mb = gb10_inference::boot_report::debug();
     if dbg_mb {
     eprintln!("[mem-budget] {} ({}), max-seq-len {max_seq_len}, batch {max_batch}, kv-cache {}",
@@ -524,7 +543,9 @@ pub(super) fn mem_budget_report(model_dir: &str, cfg: &gb10_inference::qwen::Con
                   std::path::Path::new(model_dir).display());
         eprintln!("  *** partial/stale download, or the wrong format (see the load error below).");
     }
-    if dbg_mb { eprintln!("  KV cache (~{slots} slots)  ~{} GB", fmt(kv / gf)); }
+    if dbg_mb && kv_pool_lazy {
+        eprintln!("  KV cache (shared pool, asked)  ~{} GB", fmt(kv / gf));
+    } else if dbg_mb { eprintln!("  KV cache (~{slots} slots)  ~{} GB", fmt(kv / gf)); }
     if dbg_mb { eprintln!("  calibration transient  ~{} GB (startup only, freed)", fmt(calib / gf)); }
     if quantized && dbg_mb { eprintln!("  packed-KV mirror (<=32K) ~{} GB", fmt(mirror / gf)); }
     if dbg_mb {

@@ -93,6 +93,7 @@ mod generate;
 mod gptq_gpu;
 mod gptq_rot;
 mod graphs;
+pub mod kv_pool_geom;
 mod launch_args;
 mod launch_gemm;
 mod load;
@@ -108,7 +109,7 @@ mod qwen4_exp;
 mod seed_prefill;
 mod shard_ops;
 mod state;
-pub use state::SlotPrefixSnap;
+pub use state::{KvPoolRequest, SlotPrefixSnap};
 mod tp_comm;
 mod tp_shard;
 mod verify;
@@ -410,6 +411,11 @@ pub struct GpuModel {
     /// DIRECTLY (gqa_attn_verify_e_k8v8 — the p8b kernel); prefill dequants to bf16 scratch
     /// (dequant_kv_k8v4, channel-agnostic) like the other packed modes.
     kv_k8v8: bool,
+    /// NVFP4 KV ([kv-nvfp4]=1 / --kv-cache nvfp4): E2M1 codes + FP8 e4m3 scale per 16,
+    /// codes/scales split (144 B/head row at hd 256, K and V alike) + FP8 e4m3 QSA raw
+    /// indexer keys (128 B/token/layer). The Qwen4 QAT-native KV format. Deterministic
+    /// per position like q4/k8v4.
+    kv_nvfp4: bool,
     /// SealKV trellis-compressed KV cache (`--kv-cache sealkv|sealkv-k4v2|sealkv-k2v2`):
     /// [BF16 Sink-128 | Sealed L=10 Viterbi B=16 Blocks | BF16 Tail-Ring-2048], generalized to
     /// head_dim = 128 * nsub (nsub in {1, 2, 4}). Works with dense AND QSA sparse attention,
@@ -790,7 +796,7 @@ pub const fn sealkv_max_blocks(kv_stride: usize) -> usize {
 /// k8v4 ([kv-k8v4]=1), k8v8 ([kv-k8v8]=1), and SealKV ([kv-sealkv]=k4v2|k2v2) are mutually
 /// exclusive (asserted at load); the MTP draft cache is always Bf16.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KVCacheMode { Bf16, Q4, Tq, K8v4, K8v8, SealKvK4v2, SealKvK2v2 }
+pub enum KVCacheMode { Bf16, Q4, Tq, K8v4, K8v8, Nvfp4, SealKvK4v2, SealKvK2v2 }
 
 impl KVCacheMode {
     #[inline]
