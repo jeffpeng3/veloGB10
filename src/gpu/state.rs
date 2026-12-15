@@ -136,7 +136,7 @@ impl GpuModel {
         };
         // Fresh pages are zero-filled on map (reserve(zero=true)): the QSA indexer
         // reads rows past the lane position, so a mapped page must read as zeros.
-        let qsa_bytes = kv_slots * stride * hdx * 2;
+        let qsa_bytes = kv_slots * stride * if qsa_on { self.qsa_key_row_bytes() } else { 0 };
         let geom = if self.kv_sealkv {
             let nsub = cfg.head_dim / 128;
             let usable_blocks = sealkv_max_blocks(stride);
@@ -182,7 +182,7 @@ impl GpuModel {
                 nkv,
                 k_row_bytes: self.kv_k_elems_per_pos() * 2,
                 v_row_bytes: self.kv_v_elems_per_pos() * 2,
-                hdx,
+                qsa_row_bytes: if qsa_on { self.qsa_key_row_bytes() } else { 0 },
                 k_bases: vec![0; fa_layers],
                 v_bases: vec![0; fa_layers],
                 qsa_bases: vec![0; fa_layers],
@@ -745,7 +745,7 @@ impl GpuModel {
                 let ord = qsa_ord;
                 qsa_ord += 1;
                 if self.qsa_enabled(stride) {
-                    let elems = kv_slots * stride * cfg.indexer_head_dim;
+                    let elems = kv_slots * stride * self.qsa_key_row_bytes() / 2;
                     return Some(match kv_pool.as_ref() {
                         Some(p) if p.geom.qsa_base(ord) != 0 => unsafe {
                             self.dev.upgrade_device_ptr::<half::bf16>(p.geom.qsa_base(ord), elems)

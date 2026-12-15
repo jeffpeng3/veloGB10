@@ -148,7 +148,9 @@ pub struct RowPoolGeom {
     /// Bytes per position row, one head (k8v4 at head_dim 256: K 320, V 192).
     pub k_row_bytes: usize,
     pub v_row_bytes: usize,
-    pub hdx: usize,
+    /// Bytes per QSA raw-key row: indexer_head_dim*2 (bf16) or indexer_head_dim
+    /// (FP8 under nvfp4). 0 = no QSA planes.
+    pub qsa_row_bytes: usize,
     pub k_bases: Vec<u64>,
     pub v_bases: Vec<u64>,
     pub qsa_bases: Vec<u64>,
@@ -156,7 +158,7 @@ pub struct RowPoolGeom {
 
 impl RowPoolGeom {
     fn qsa_slot_bytes(&self) -> usize {
-        self.cap * self.hdx * 2
+        self.cap * self.qsa_row_bytes
     }
 
 }
@@ -388,7 +390,7 @@ impl RowPoolGeom {
                     ranges: vec![RangeDesc {
                         offset: 0,
                         capacity: self.qsa_slot_bytes(),
-                        prefix: PrefixKind::Linear { bytes_per_row: self.hdx * 2 },
+                        prefix: PrefixKind::Linear { bytes_per_row: self.qsa_row_bytes },
                         qsa_keep: true,
                     }],
                 });
@@ -673,7 +675,7 @@ mod tests {
             nkv: 2,
             k_row_bytes: 320,
             v_row_bytes: 192,
-            hdx: 128,
+            qsa_row_bytes: 256,
             k_bases: (0..layers).map(|i| 0x1_0000_0000 + (i as u64) * 0x4_0000_0000).collect(),
             v_bases: (0..layers).map(|i| 0x3_0000_0000 + (i as u64) * 0x4_0000_0000).collect(),
             qsa_bases: (0..layers).map(|i| 0x2_0000_0000 + (i as u64) * 0x4_0000_0000).collect(),
@@ -759,6 +761,17 @@ mod tests {
                 assert_eq!(pa + *pl as u64, *da, "{name}");
             }
         }
+        // nvfp4: 144 B K/V rows, 128 B FP8 QSA rows = 7,040 B/token.
+        let mut g = k8v4_geom(8, 1 << 20);
+        g.k_row_bytes = 144;
+        g.v_row_bytes = 144;
+        g.qsa_row_bytes = 128;
+        let pool = g.pool_geom();
+        let lane_1m = pool.slot_pages(0, extent_rows(1 << 20, pool.cap)) * KV_POOL_PAGE;
+        assert_eq!(lane_1m, (1 << 20) * 7_040);
+        assert!(pool.fits_alone(1 << 20, 32_000_000_000 / KV_POOL_PAGE));
+        assert_eq!(pool.alias_plan(0, 1, 25_000, 0).ranges.len(), 50);
+        assert!(pool.alias_plan(0, 1, 25_000, 0).shared_pages() > 0);
         // SealKV k2v2 registers through the sealed prefix rule.
         let mut g = qwen4_geom(8, 1 << 20);
         g.blk_bytes = 1376;
