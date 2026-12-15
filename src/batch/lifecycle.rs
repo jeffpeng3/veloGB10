@@ -142,21 +142,30 @@ impl BatchScheduler {
         // a wedged first request in v3.) Diagnostic-only: kv_slots = n_state_slots costs a few
         // GB of extra KV allocation on an audit boot; the serving layout is UNCHANGED when off.
         let kv_alloc_slots = if audit_on { n_state_slots } else { max_batch };
-        let mut state = gpu.new_batch_state(kv_alloc_slots, n_state_slots, kv_stride);
+        // Shared KV pool (--kv-pool lazy|full): resolved here, where TP/audit/SealKV
+        // are all known; unsupported combinations fall back to stock with one notice.
+        // The floor extent is mapped inside construction, before graph capture below.
+        let kv_pool_req = super::kv_pool::kv_pool_resolve(&gpu, audit_on);
+        let mut state = gpu.new_batch_state_pooled(kv_alloc_slots, n_state_slots, kv_stride, kv_pool_req);
         // Report the SERVING allocation's KV bytes once, from the buffers that
         // were just allocated. Doing it inside `new_batch_state` would also count the MTP-cost
         // calibration's throwaway state (one extra state at boot), and probes/benches would count
-        // theirs. SealKV (sealed) and row-major formats are both covered here.
+        // theirs. SealKV (sealed) and row-major formats are both covered here. A pooled state's
+        // buffers are VMM reservations (not resident), so report the physical pool instead.
         use cudarc::driver::DeviceSlice;
-        let (kv_bytes, qsa_bytes): (u64, u64) = (
-            state.k_cache.iter().chain(state.v_cache.iter()).flatten()
-                .map(|s| s.len() as u64 * 2).sum::<u64>()
-            + state.sealkv_layers.iter().flatten()
-                .map(|l| l.sealed_buf.len() as u64
-                    + (l.k_sink.len() + l.v_sink.len() + l.k_tail.len() + l.v_tail.len()) as u64 * 2)
-                .sum::<u64>(),
-            state.qsa_keys.iter().flatten().map(|s| s.len() as u64 * 2).sum(),
-        );
+        let (kv_bytes, qsa_bytes): (u64, u64) = if let Some(p) = state.kv_pool.as_ref() {
+            (p.vmm.lock().unwrap().pool_bytes() as u64, 0)
+        } else {
+            (
+                state.k_cache.iter().chain(state.v_cache.iter()).flatten()
+                    .map(|s| s.len() as u64 * 2).sum::<u64>()
+                + state.sealkv_layers.iter().flatten()
+                    .map(|l| l.sealed_buf.len() as u64
+                        + (l.k_sink.len() + l.v_sink.len() + l.k_tail.len() + l.v_tail.len()) as u64 * 2)
+                    .sum::<u64>(),
+                state.qsa_keys.iter().flatten().map(|s| s.len() as u64 * 2).sum(),
+            )
+        };
         crate::metrics::kv_pool_add_bytes(0, kv_bytes);
         crate::metrics::kv_pool_add_bytes(1, qsa_bytes);
         if prefix_cache {
@@ -552,6 +561,7 @@ impl BatchScheduler {
             gaad_stat_forced: 0,
             tp_tokenizer_path: None,
             tp_schema_vocab: None,
+            kv_pool_wait_key: None,
         };
         // COPY27B: the copy arm keeps the head's depth policy exploring (see MtpPolicy::explore_every).
         if s.copy_arm.is_some() { s.mtp.set_explore(COPY_MTP_EXPLORE_EVERY); s.mtp.open_deep(); }
@@ -711,9 +721,15 @@ impl BatchScheduler {
             if closed && pending.is_empty() && self.num_active() == 0 && self.pf.is_none() {
                 break;
             }
-            // Admit either a packed multi-prompt short-prompt batch (`k >= 2`, one 40-layer sweep!)
-            // or a single request into the prefill cursor.
-            if self.pf.is_none() && !pending.is_empty() {
+            // Shared KV pool admission gate: a prompt whose extent cannot fit while
+            // running lanes hold the pool waits at the queue head (decode below still
+            // runs; retry next iteration). With nothing running, admission proceeds
+            // and finishes an over-pool prompt `length` instead of waiting forever.
+            if self.pf.is_none() && !pending.is_empty() && self.num_active() > 0
+                && !self.kv_pool_admit_gate(&pending[0])
+            {
+                self.kv_pool_note_wait(&pending[0]);
+            } else if self.pf.is_none() && !pending.is_empty() {
                 let avail_slots = self.max_batch.saturating_sub(self.num_active());
                 let k_pack = self.count_packable_short_prefix(&pending, avail_slots);
                 if k_pack >= 2 {
